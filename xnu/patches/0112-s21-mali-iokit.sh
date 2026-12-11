@@ -73,7 +73,6 @@ enum {
 	kSMFence = 14,          /* GPU fence tickets of this task for the present gate: op 0 issue -> ticket, 1 done(ticket), 2 query,
 	                         * 3 tag [ticket, IOSurface ids...] (surface gate) */
 	kSMFBStats = 15,        /* framebuffer pacing counters (SweetFramebuffer.cpp sweet_fb_stats), 16 scalars */
-	kSMWebWin = 16,         /* web video test window flag for every process's Metal plug-in: in [op] 0 off, 1 on, 2 query; out [flag] */
 };
 
 /*
@@ -422,8 +421,68 @@ OSDefineMetaClassAndStructors(SweetMali, IOService);
  */
 class IOAcceleratorES : public IOService {
 	OSDeclareDefaultStructors(IOAcceleratorES);
+
+public:
+	/* user space may (re)set the two discovery properties after boot (docs: y2sios
+	 * MiniIOMobileFramebuffer.cpp / metal.md). IORegistryEntry::setProperties is
+	 * kIOReturnUnsupported by default, so without this override a user-space tool cannot
+	 * switch Metal's discovery on or off without a reboot. */
+	virtual IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
 };
 OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+
+#define kAccelPluginNameKey  "MetalPluginName"
+#define kAccelPluginClassKey "MetalPluginClassName"
+
+IOReturn
+IOAcceleratorES::setProperties(OSObject *properties)
+{
+	OSDictionary *dict = OSDynamicCast(OSDictionary, properties);
+	OSCollectionIterator *keys;
+	OSObject *next;
+
+	if (dict == NULL || dict->getCount() == 0) {
+		return kIOReturnBadArgument;
+	}
+	keys = OSCollectionIterator::withCollection(dict);
+	if (keys == NULL) {
+		return kIOReturnNoMemory;
+	}
+	/* first pass: refuse anything but the two keys, and anything that is not a string */
+	while ((next = keys->getNextObject()) != NULL) {
+		const OSSymbol *key = OSDynamicCast(OSSymbol, next);
+
+		if (key == NULL || (!key->isEqualTo(kAccelPluginNameKey) &&
+		    !key->isEqualTo(kAccelPluginClassKey)) ||
+		    OSDynamicCast(OSString, dict->getObject(key)) == NULL) {
+			sweet_mali_log_str("service: IOAcceleratorES: refused a property that is not "
+			    "MetalPluginName/MetalPluginClassName as a string");
+			keys->release();
+			return kIOReturnUnsupported;
+		}
+	}
+	/* second pass: set, or remove when the string is empty */
+	keys->reset();
+	while ((next = keys->getNextObject()) != NULL) {
+		const OSSymbol *key = OSDynamicCast(OSSymbol, next);
+		OSString *value = OSDynamicCast(OSString, dict->getObject(key));
+
+		if (value->getLength() == 0) {
+			removeProperty(key);
+			sweet_mali_log_str("service: IOAcceleratorES: property removed");
+		} else if (setProperty(key, value)) {
+			char ln[160];
+			snprintf(ln, sizeof ln, "service: IOAcceleratorES: %s = %s (set by user space)",
+			    key->getCStringNoCopy(), value->getCStringNoCopy());
+			sweet_mali_log_str(ln);
+		} else {
+			keys->release();
+			return kIOReturnNoMemory;
+		}
+	}
+	keys->release();
+	return kIOReturnSuccess;
+}
 
 
 /* bring-up check through the same paths the user client uses: BO -> physical pages -> GPU map -> job */
@@ -538,12 +597,24 @@ SweetMali::start(IOService *provider)
 		if (PE_parse_boot_argn("sweetmetal", &metal, sizeof(metal)) && metal != 0) {
 			IOAcceleratorES *acc = OSTypeAlloc(IOAcceleratorES);
 			if (acc != NULL && acc->init()) {
-				acc->setProperty("MetalPluginName", "SweetMetal");
-				acc->setProperty("MetalPluginClassName", "SweetMTLDevice");
 				acc->setProperty(kIOUserClientClassKey, "SweetMaliUserClient");
 				if (acc->attach(this)) {
 					acc->registerService();
-					sweet_mali_log_str("service: IOAcceleratorES (SweetMetal) published");
+					/*
+					 * The two discovery properties belong to the REGISTERED entry: Metal
+					 * enumerates IOServiceMatching("IOAcceleratorES") and reads them off the
+					 * service it finds. Set them after registerService() so they are part of
+					 * that entry, and log the outcome so the console shows what was published.
+					 */
+					bool pn = acc->setProperty(kAccelPluginNameKey, "SweetMetal");
+					bool pc = acc->setProperty(kAccelPluginClassKey, "SweetMTLDevice");
+					{
+						char ln[160];
+						snprintf(ln, sizeof ln,
+						    "service: IOAcceleratorES (SweetMetal) published "
+						    "(plugin %d, class %d)", pn, pc);
+						sweet_mali_log_str(ln);
+					}
 				}
 			}
 			OSSafeReleaseNULL(acc);
@@ -760,18 +831,6 @@ SweetMaliUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments
 			args->scalarOutput[1] = o1;
 		}
 		args->scalarOutputCount = outs < 2 ? outs : 2;
-		return kIOReturnSuccess;
-	}
-	if (selector == kSMWebWin) {
-		static volatile uint32_t sm_webwin_flag;
-		uint64_t op = args->scalarInputCount >= 1 ? args->scalarInput[0] : 2;
-		if (op == 0 || op == 1) {
-			sm_webwin_flag = (uint32_t)op;
-		}
-		if (outs >= 1) {
-			args->scalarOutput[0] = sm_webwin_flag;
-		}
-		args->scalarOutputCount = outs < 1 ? outs : 1;
 		return kIOReturnSuccess;
 	}
 	if (selector == kSMFBStats) {
